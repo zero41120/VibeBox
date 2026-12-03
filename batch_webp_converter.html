@@ -99,8 +99,9 @@
         </label>
         <label class="block space-y-1">
           <span class="flex justify-between">Size <span data-field="scale">100%</span></span>
-          <input data-control="scale" type="range" min="1" max="100" step="1" value="100" disabled class="w-full accent-indigo-500" />
+          <input data-control="scale" type="range" min="0.01" max="100" step="any" value="100" disabled class="w-full accent-indigo-500" />
         </label>
+        <p class="text-slate-400" data-field="limit"></p>
         <button data-control="preset" disabled class="text-indigo-300 hover:text-indigo-200 underline">2K preset: waiting…</button>
         <p class="text-indigo-300" data-field="selected">Waiting…</p>
         <button data-control="download" disabled class="w-full px-3 py-2 text-sm font-medium bg-indigo-600 hover:bg-indigo-500 rounded-lg">Download WebP</button>
@@ -228,6 +229,7 @@
       setField(item, 'scale', `${percent}% · ${width} × ${height} px`);
       item.card.querySelector('[data-control="quality"]').value = item.quality;
       const scaleSlider = item.card.querySelector('[data-control="scale"]');
+      scaleSlider.max = (item.maxScale ?? 1) * 100;
       scaleSlider.value = item.scale * 100;
     }
 
@@ -334,34 +336,42 @@
         bitmap = await createImageBitmap(item.file, { premultiplyAlpha: 'none' });
         item.originalWidth = bitmap.width;
         item.originalHeight = bitmap.height;
-        // Rasterize oversized sources into a GPU-safe intermediate before uploading
-        // them as a texture. Keep the aspect ratio and use high-quality downsampling.
-        const probe = document.createElement('canvas').getContext('webgl');
-        const maxTexture = probe?.getParameter(probe.MAX_TEXTURE_SIZE) || 16384;
-        probe?.getExtension('WEBGL_lose_context')?.loseContext();
-        if (Math.max(bitmap.width, bitmap.height) > maxTexture) {
-          const sourceScale = maxTexture / Math.max(bitmap.width, bitmap.height);
-          const limited = document.createElement('canvas');
-          limited.width = Math.max(1, Math.floor(bitmap.width * sourceScale));
-          limited.height = Math.max(1, Math.floor(bitmap.height * sourceScale));
-          const context = limited.getContext('2d');
-          if (!context) throw new Error('Could not create a canvas to limit the oversized source.');
-          context.drawImage(bitmap, 0, 0, limited.width, limited.height);
-          const limitedBitmap = await createImageBitmap(limited);
-          bitmap.close();
-          bitmap = limitedBitmap;
+        gl = canvas.getContext('webgl', { alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: true });
+        if (!gl) throw new Error('WebGL unavailable. Enable hardware acceleration or use a supported browser.');
+        const maxTexture = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+        const maxViewport = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+        const maxBuffer = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE);
+        const maxWidth = Math.min(maxTexture, maxViewport[0], maxBuffer, 16383);
+        const maxHeight = Math.min(maxTexture, maxViewport[1], maxBuffer, 16383);
+        const area = item.originalWidth * item.originalHeight;
+        // Use hardware limits, then account for browser drawing-buffer clamping.
+        let maxScale = Math.min(item.maxScale ?? 1, maxWidth / bitmap.width, maxHeight / bitmap.height);
+        while (true) {
+          canvas.width = Math.max(1, Math.floor(item.originalWidth * maxScale));
+          canvas.height = Math.max(1, Math.floor(item.originalHeight * maxScale));
+          if (gl.isContextLost()) throw new Error('WebGL context lost. Try a smaller batch or image.');
+          if (gl.drawingBufferWidth === canvas.width && gl.drawingBufferHeight === canvas.height) break;
+          if (!gl.drawingBufferWidth || !gl.drawingBufferHeight) throw new Error('Browser could not allocate a canvas.');
+          maxScale = Math.min(gl.drawingBufferWidth / item.originalWidth, gl.drawingBufferHeight / item.originalHeight);
         }
-        const area = bitmap.width * bitmap.height;
-        item.presetScale = Math.min(1, Math.sqrt(MAX_PIXELS / area));
+        item.maxScale = maxScale;
+        item.presetScale = Math.min(item.maxScale, Math.sqrt(MAX_PIXELS / area));
         if (!item.initialized) {
-          item.scale = resizeOption.checked ? item.presetScale : 1;
+          item.scale = resizeOption.checked ? item.presetScale : item.maxScale;
           item.initialized = true;
         }
+        item.scale = Math.min(item.scale, item.maxScale);
         updateSliders(item);
-        const width = Math.max(1, Math.floor(bitmap.width * item.scale));
-        const height = Math.max(1, Math.floor(bitmap.height * item.scale));
+        setField(item, 'limit', `Size limit: ${(item.maxScale * 100).toFixed(2)}% of original width/height · browser/GPU limit`);
+        const width = Math.max(1, Math.floor(item.originalWidth * item.scale));
+        const height = Math.max(1, Math.floor(item.originalHeight * item.scale));
+        if (bitmap.width !== width || bitmap.height !== height) {
+          const resized = await createImageBitmap(bitmap, { resizeWidth: width, resizeHeight: height, resizeQuality: 'high', premultiplyAlpha: 'none' });
+          bitmap.close();
+          bitmap = resized;
+        }
         const scalePercent = (item.scale * 100).toFixed(2);
-        setField(item, 'dimensions', `${bitmap.width} × ${bitmap.height} → ${width} × ${height} px · ${scalePercent}% of original width/height · ${(width * height / 1e6).toFixed(2)} MP`);
+        setField(item, 'dimensions', `${item.originalWidth} × ${item.originalHeight} → ${width} × ${height} px · ${scalePercent}% of original width/height · ${(width * height / 1e6).toFixed(2)} MP`);
         item.card.querySelector('[data-control="preset"]').textContent = `Apply 2K preset · ${(item.presetScale * 100).toFixed(2)}% of original width/height`;
         setField(item, 'selected', `Encoding ${item.quality}%…`);
         gl = renderTexture(canvas, bitmap, width, height);
@@ -463,7 +473,7 @@
     });
     resizeOption.addEventListener('change', () => {
       items.forEach(item => {
-        item.scale = resizeOption.checked ? item.presetScale : 1;
+        item.scale = resizeOption.checked ? item.presetScale : (item.maxScale ?? 1);
         updateSliders(item);
       });
       if (items.length) processItems(items);
